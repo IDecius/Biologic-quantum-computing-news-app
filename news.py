@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -142,6 +143,9 @@ class Article:
     published_at: datetime | None
     relevance: int
     article_text: str = ""
+    # True for articles already summarized in an earlier refresh: they are sent
+    # to the AI by title only, to spot new articles that repeat them.
+    already_summarized: bool = False
 
     @property
     def display_date(self) -> str:
@@ -679,6 +683,86 @@ def fetch_articles(
     return ranked[:MAX_ARTICLES], warnings
 
 
+_TRACKING_PARAMETERS = {"fbclid", "gclid", "ocid", "oc", "ref", "cmpid", "guccounter"}
+_STORY_STOPWORDS = {
+    "a", "an", "the", "of", "to", "in", "on", "for", "and", "is", "at", "with",
+    "le", "la", "les", "un", "une", "des", "de", "du", "et", "en", "au", "aux",
+}
+
+
+def _canonical_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url.strip())
+    host = parsed.netloc.lower().removeprefix("www.")
+    query = sorted(
+        (key, value)
+        for key, value in urllib.parse.parse_qsl(parsed.query)
+        if not key.lower().startswith(("utm_", "mc_"))
+        and key.lower() not in _TRACKING_PARAMETERS
+    )
+    suffix = f"?{urllib.parse.urlencode(query)}" if query else ""
+    return f"{host}{parsed.path.rstrip('/')}{suffix}"
+
+
+def _story_tokens(article: Article) -> tuple[str, ...]:
+    title = article.title
+    source = article.source.strip()
+    for separator in (" - ", " – ", " — ", " | "):
+        suffix = separator + source
+        if source and title.casefold().endswith(suffix.casefold()):
+            title = title[: -len(suffix)]
+            break
+    text = unicodedata.normalize("NFKD", title.casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return tuple(
+        token
+        for token in re.findall(r"[a-z0-9]+", text)
+        if token not in _STORY_STOPWORDS
+    )
+
+
+def same_story(first: Article, second: Article) -> bool:
+    """Obvious repeats only: same page, same headline, or a near-identical headline.
+
+    Different numbers (Q3/Q4, version 1/2) always mean different stories.
+    Rewritten headlines about the same event are left to the AI.
+    """
+    if _canonical_url(first.url) == _canonical_url(second.url):
+        return True
+    first_tokens, second_tokens = _story_tokens(first), _story_tokens(second)
+    if first_tokens == second_tokens and len(first_tokens) >= 3:
+        return True
+    first_set, second_set = set(first_tokens), set(second_tokens)
+    if min(len(first_set), len(second_set)) < 5:
+        return False
+    first_numbers = {t for t in first_set if any(c.isdigit() for c in t)}
+    second_numbers = {t for t in second_set if any(c.isdigit() for c in t)}
+    if first_numbers != second_numbers:
+        return False
+    return len(first_set & second_set) / len(first_set | second_set) >= 0.85
+
+
+def drop_repeated_stories(
+    articles_by_category: dict[str, list[Article]],
+) -> tuple[dict[str, list[Article]], dict[str, int]]:
+    """Keep each story once in the whole report, without any AI request.
+
+    Categories are read in tab order and articles in display order (most recent
+    first), so a story stays in the first tab and at the most recent position.
+    """
+    kept: list[Article] = []
+    result: dict[str, list[Article]] = {}
+    removed: dict[str, int] = {}
+    for category, articles in articles_by_category.items():
+        result[category] = []
+        for article in articles:
+            if any(same_story(article, other) for other in kept):
+                removed[category] = removed.get(category, 0) + 1
+                continue
+            kept.append(article)
+            result[category].append(article)
+    return result, removed
+
+
 def summarize_from_feed(articles: list[Article]) -> list[dict[str, Any]]:
     points = []
     for index, article in enumerate(articles, start=1):
@@ -700,7 +784,54 @@ def summarize_from_feed(articles: list[Article]) -> list[dict[str, Any]]:
     return points
 
 
-def _article_summary_input(article: Article) -> dict[str, str]:
+def _summary_prompt(articles: list[Article]) -> str:
+    prompt = (
+        "Tu es un rédacteur scientifique prudent. Pour chaque article de la "
+        "liste, peu importe la langue du texte source, rédige en français "
+        "un résumé détaillé de 3 à 5 phrases. Utilise en priorité le texte "
+        "de l’article; si celui-ci est vide, utilise son extrait RSS. "
+        "N’ajoute aucun fait qui n’est pas présent dans ces textes. Vérifie "
+        "aussi si un article reprend exactement la même nouvelle qu’un article "
+        "précédent de la liste. Ne considère pas comme doublons deux articles "
+        "qui partagent seulement un thème, ni un article de suivi apportant "
+        "une information substantiellement nouvelle. Pour un doublon, indique "
+        "dans duplicate_of l’indice du premier article qui couvre cette "
+        "nouvelle; sinon, indique null. "
+    )
+    if any(article.already_summarized for article in articles):
+        prompt += (
+            "Les articles marqués deja_resume ont déjà été publiés : ne les "
+            "résume pas (mets exactement \"-\" dans summary) et ne cherche pas "
+            "leurs doublons entre eux. Ils servent à repérer qu’un article "
+            "non marqué reprend une nouvelle déjà publiée : dans ce cas, "
+            "indique son indice dans duplicate_of. "
+        )
+    prompt += (
+        "Retourne exactement un point par article, sans en omettre ni en "
+        "fusionner. Réponds uniquement en JSON avec la forme "
+        '{"points":[{"article_index":1,"summary":"...","duplicate_of":null}]}. '
+        "Les indices sont ceux de la liste fournie et commencent à 1."
+    )
+    return prompt
+
+
+def _summary_request_content(articles: list[Article]) -> str:
+    return json.dumps(
+        [
+            {"article_index": index, **_article_summary_input(article)}
+            for index, article in enumerate(articles, start=1)
+        ],
+        ensure_ascii=False,
+    )
+
+
+def _article_summary_input(article: Article) -> dict[str, Any]:
+    if article.already_summarized:
+        return {
+            "title": article.title,
+            "source": article.source,
+            "deja_resume": True,
+        }
     return {
         "title": article.title,
         "source": article.source,
@@ -720,6 +851,7 @@ def _complete_missing_points(
         index
         for index in range(1, len(articles) + 1)
         if index not in points_by_index
+        and not articles[index - 1].already_summarized
     ]
     if not missing_indexes:
         return validated
@@ -732,7 +864,11 @@ def _complete_missing_points(
         if isinstance(duplicate_of, int):
             mapped_point["duplicate_of"] = missing_indexes[duplicate_of - 1]
         points_by_index[original_index] = mapped_point
-    return [points_by_index[index] for index in range(1, len(articles) + 1)]
+    return [
+        points_by_index[index]
+        for index in range(1, len(articles) + 1)
+        if index in points_by_index
+    ]
 
 
 def _summarize_with_gemini(
@@ -743,32 +879,11 @@ def _summarize_with_gemini(
         "https://generativelanguage.googleapis.com/v1beta",
     ).rstrip("/")
     model = os.environ.get("NEWS_AI_MODEL", "").strip() or "gemini-3.8-flash"
-    prompt = (
-        "Tu es un rédacteur scientifique prudent. Pour chaque article de la "
-        "liste, peu importe la langue du texte source, rédige en français "
-        "un résumé détaillé de 3 à 5 phrases. Utilise "
-        "en priorité le texte de l’article; si celui-ci est vide, utilise son "
-        "extrait RSS. N’ajoute aucun fait qui n’est pas présent dans ces textes. "
-        "Vérifie aussi si un article reprend exactement la même nouvelle qu’un "
-        "article précédent de la liste. Ne considère pas comme doublons deux "
-        "articles qui partagent seulement un thème, ni un article de suivi "
-        "apportant une information substantiellement nouvelle. Pour un doublon, "
-        "indique dans duplicate_of l’indice du premier article qui couvre cette "
-        "nouvelle; sinon, indique null. Retourne exactement un point par article, "
-        "sans en omettre ni en fusionner. Réponds uniquement en JSON avec la forme "
-        '{"points":[{"article_index":1,"summary":"...","duplicate_of":null}]}. '
-        "Les indices sont ceux de la liste fournie et commencent à 1."
-    )
-    content = json.dumps(
-        [
-            {"article_index": index, **_article_summary_input(article)}
-            for index, article in enumerate(articles, start=1)
-        ],
-        ensure_ascii=False,
-    )
     payload = {
-        "system_instruction": {"parts": [{"text": prompt}]},
-        "contents": [{"role": "user", "parts": [{"text": content}]}],
+        "system_instruction": {"parts": [{"text": _summary_prompt(articles)}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": _summary_request_content(articles)}]}
+        ],
         "generationConfig": {
             "temperature": 0.2,
             "responseMimeType": "application/json",
@@ -818,42 +933,13 @@ def _summarize_with_chat_completions(
     model: str,
     retry_missing: bool = True,
 ) -> list[dict[str, Any]]:
-    prompt = (
-        "Tu es un rédacteur scientifique prudent. Pour chaque article, "
-        "peu importe la langue du texte source, rédige en français "
-        "un résumé détaillé de 3 à 5 phrases. Utilise en priorité le texte "
-        "de l’article; si celui-ci est vide, utilise son extrait RSS. "
-        "N’ajoute aucun fait absent de ces textes. Vérifie aussi si un article "
-        "reprend exactement la même nouvelle qu’un article précédent de la "
-        "liste. Ne considère pas comme doublons deux articles qui partagent "
-        "seulement un thème, ni un article de suivi apportant une information "
-        "substantiellement nouvelle. Pour un doublon, indique dans duplicate_of "
-        "l’indice du premier article qui couvre cette nouvelle; sinon, indique "
-        "null. Retourne exactement un point pour chaque article fourni, sans "
-        "en omettre ni en fusionner. "
-        "Réponds en JSON avec la forme "
-        '{"points":[{"article_index":1,"summary":"...","duplicate_of":null}]}. '
-        "Les indices sont ceux de la liste fournie et commencent à 1."
-    )
     payload = {
         "model": model,
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": prompt},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    [
-                        {
-                            "article_index": index,
-                            **_article_summary_input(article),
-                        }
-                        for index, article in enumerate(articles, start=1)
-                    ],
-                    ensure_ascii=False,
-                ),
-            },
+            {"role": "system", "content": _summary_prompt(articles)},
+            {"role": "user", "content": _summary_request_content(articles)},
         ],
     }
     request = urllib.request.Request(
@@ -875,7 +961,7 @@ def _summarize_with_chat_completions(
         if exc.code == 413 and len(articles) > 1:
             exc.close()
             midpoint = len(articles) // 2
-            first_half = _summarize_with_chat_completions(
+            first_half = [] if all(a.already_summarized for a in articles[:midpoint]) else _summarize_with_chat_completions(
                 articles[:midpoint],
                 api_key,
                 provider=provider,
@@ -883,7 +969,7 @@ def _summarize_with_chat_completions(
                 model=model,
                 retry_missing=retry_missing,
             )
-            second_half = _summarize_with_chat_completions(
+            second_half = [] if all(a.already_summarized for a in articles[midpoint:]) else _summarize_with_chat_completions(
                 articles[midpoint:],
                 api_key,
                 provider=provider,
@@ -1149,8 +1235,12 @@ def _validate_points(
             validated.append(validated_point)
             seen.add(article_index)
 
-    expected_indexes = set(range(1, len(articles) + 1))
-    if require_all and seen != expected_indexes:
+    expected_indexes = {
+        index
+        for index, article in enumerate(articles, start=1)
+        if not article.already_summarized
+    }
+    if require_all and not expected_indexes <= seen:
         missing_indexes = ", ".join(
             str(index) for index in sorted(expected_indexes - seen)
         )
@@ -1208,33 +1298,65 @@ def summarize_categories_with_ai(
     *,
     use_cache: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Summarize all categories in a single AI call using a local URL cache."""
+    """Summarize all categories in a single AI call using a local URL cache.
+
+    Articles already in the cache are not summarized again, but their titles
+    travel in the same request so that a new article repeating one of them is
+    recognised as a duplicate. Each point carries a ``story_key`` shared by
+    every article telling the same story, across categories.
+    """
     cache = _load_summary_cache() if use_cache else {}
 
-    uncached_articles: list[Article] = []
-    url_to_batch_index: dict[str, int] = {}
-
+    new_articles: list[Article] = []
+    context_articles: list[Article] = []
+    seen_urls: set[str] = set()
     for articles in articles_by_category.values():
         for article in articles:
-            if article.url in cache or article.url in url_to_batch_index:
+            if article.url in seen_urls:
                 continue
-            uncached_articles.append(article)
-            url_to_batch_index[article.url] = len(uncached_articles)
+            seen_urls.add(article.url)
+            if article.url in cache:
+                context_articles.append(replace(article, already_summarized=True))
+            else:
+                new_articles.append(article)
 
+    # Already published articles come first: a new article repeating one of
+    # them points back to it, so the story keeps its original place.
+    batch = context_articles + new_articles
+    context_count = len(context_articles)
     batch_results_by_url: dict[str, dict[str, Any]] = {}
     cache_changed = False
-    if uncached_articles:
-        batch_points = summarize_with_ai(uncached_articles)
+
+    def story_root(url: str) -> str:
+        known = batch_results_by_url.get(url) or cache.get(url) or {}
+        return known.get("duplicate_of_url") or url
+
+    if new_articles:
+        batch_points = sorted(
+            summarize_with_ai(batch), key=lambda point: point["article_index"]
+        )
         for point in batch_points:
             idx = point["article_index"] - 1
-            article = uncached_articles[idx]
+            article = batch[idx]
             duplicate_of = point.get("duplicate_of")
             duplicate_url = (
-                uncached_articles[duplicate_of - 1].url
-                if isinstance(duplicate_of, int)
-                and 1 <= duplicate_of <= len(uncached_articles)
+                story_root(batch[duplicate_of - 1].url)
+                if isinstance(duplicate_of, int) and 1 <= duplicate_of <= len(batch)
                 else None
             )
+            if duplicate_url == article.url:
+                duplicate_url = None
+            if idx < context_count:
+                # Already summarized: only remember a newly spotted repeat.
+                if use_cache and duplicate_url and not cache[article.url].get(
+                    "duplicate_of_url"
+                ):
+                    cache[article.url] = {
+                        **cache[article.url],
+                        "duplicate_of_url": duplicate_url,
+                    }
+                    cache_changed = True
+                continue
             entry = {
                 "summary": point["summary"],
                 "provider": point.get("provider", "IA"),
@@ -1271,6 +1393,7 @@ def summarize_categories_with_ai(
                     "summary": entry["summary"],
                     "provider": entry.get("provider", "Cache local"),
                     "duplicate_of": local_dup,
+                    "story_key": dup_url or article.url,
                 }
             )
         results_by_category[category] = category_points
