@@ -21,6 +21,8 @@ from app import (
 )
 from news import (
     Article,
+    drop_repeated_stories,
+    same_story,
     LOCAL_SUMMARY_PROVIDER,
     NEWS_CATEGORIES,
     NewsCategory,
@@ -1609,6 +1611,318 @@ class SummaryUrlCacheTests(unittest.TestCase):
         summarize.assert_called_once()
         self.assertEqual(result["quantum_computing"][1]["summary"], "Résumé 2")
         self.assertEqual(result["quantum_computing"][1]["provider"], "Groq")
+
+
+def _titled(title: str, url: str, source: str = "Research News") -> Article:
+    return Article(
+        title=title,
+        url=url,
+        source=source,
+        description="",
+        published_at=None,
+        relevance=20,
+    )
+
+
+class SameStoryTests(unittest.TestCase):
+    def test_same_page_with_tracking_parameters_is_the_same_story(self) -> None:
+        first = _titled("A", "https://www.example.org/news/ibm-chip/?utm_source=x&id=7")
+        second = _titled("B", "https://example.org/news/ibm-chip?id=7&fbclid=abc")
+        self.assertTrue(same_story(first, second))
+
+    def test_different_pages_are_different_stories(self) -> None:
+        self.assertFalse(
+            same_story(
+                _titled("IBM unveils a new chip", "https://example.org/a?id=1"),
+                _titled("Google tests error correction", "https://example.org/a?id=2"),
+            )
+        )
+
+    def test_same_headline_from_two_outlets_is_the_same_story(self) -> None:
+        first = _titled(
+            "IBM dévoile un processeur quantique de 1 000 qubits - Les Échos",
+            "https://a.example/1",
+            "Les Échos",
+        )
+        second = _titled(
+            "IBM dévoile un processeur quantique de 1 000 qubits - Reuters",
+            "https://b.example/2",
+            "Reuters",
+        )
+        self.assertTrue(same_story(first, second))
+
+    def test_accents_case_and_punctuation_are_ignored(self) -> None:
+        first = _titled("Modèles du monde : l'IA apprend à prédire !", "https://a.example/1")
+        second = _titled("MODELES DU MONDE - l’IA apprend à prédire", "https://b.example/2")
+        self.assertTrue(same_story(first, second))
+
+    def test_one_extra_word_in_a_long_headline_is_still_a_repeat(self) -> None:
+        first = _titled(
+            "Quantum startup unveils new error correction method for superconducting qubits today",
+            "https://a.example/1",
+        )
+        second = _titled(
+            "Quantum startup unveils new error correction method for superconducting qubits",
+            "https://b.example/2",
+        )
+        self.assertTrue(same_story(first, second))
+
+    def test_different_numbers_mean_different_stories(self) -> None:
+        first = _titled("IonQ reports strong Q3 results with record revenue growth", "https://a.example/1")
+        second = _titled("IonQ reports strong Q4 results with record revenue growth", "https://b.example/2")
+        self.assertFalse(same_story(first, second))
+
+    def test_short_or_loosely_related_headlines_are_left_to_the_ai(self) -> None:
+        self.assertFalse(
+            same_story(
+                _titled("Quantum computing stocks rally", "https://a.example/1"),
+                _titled("Quantum computing stocks rally again", "https://b.example/2"),
+            )
+        )
+        self.assertFalse(
+            same_story(
+                _titled("Quantum computing stocks rally as IonQ surges", "https://a.example/1"),
+                _titled("Quantum computing stocks fall as IonQ slides", "https://b.example/2"),
+            )
+        )
+
+    def test_story_is_kept_once_in_the_first_tab_and_most_recent_position(self) -> None:
+        shared = "Researchers use quantum computing to simulate engineering materials faster"
+        result, removed = drop_repeated_stories(
+            {
+                "quantum_computing": [
+                    _titled("Alpha quantum news", "https://q.example/1"),
+                    _titled(shared, "https://q.example/2"),
+                    _titled(shared + " - Other", "https://q.example/3", "Other"),
+                ],
+                "world_models": [_titled("World model news", "https://w.example/1")],
+                "computational_engineering": [
+                    _titled(shared, "https://www.q.example/2/?utm_medium=rss"),
+                    _titled("Engineering news", "https://e.example/1"),
+                ],
+            }
+        )
+
+        self.assertEqual(
+            [a.url for a in result["quantum_computing"]],
+            ["https://q.example/1", "https://q.example/2"],
+        )
+        self.assertEqual(len(result["world_models"]), 1)
+        self.assertEqual(
+            [a.url for a in result["computational_engineering"]],
+            ["https://e.example/1"],
+        )
+        self.assertEqual(
+            removed, {"quantum_computing": 1, "computational_engineering": 1}
+        )
+
+
+class RepeatsAcrossRefreshesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cache_path = Path(directory.name) / "summary_cache.json"
+        patcher = patch("news._summary_cache_path", return_value=self.cache_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.old = _titled("IBM unveils 1,000 qubit chip", "https://example.org/old")
+        self.new = _titled("IBM's new quantum processor reaches 1,000 qubits", "https://example.org/new")
+        self.other = _titled("Google tests a new algorithm", "https://example.org/other")
+
+    def _first_refresh(self) -> None:
+        with patch(
+            "news.summarize_with_ai",
+            return_value=[
+                {"article_index": 1, "summary": "Résumé ancien", "provider": "Groq", "duplicate_of": None}
+            ],
+        ):
+            summarize_categories_with_ai({"quantum_computing": [self.old]})
+
+    def test_already_summarized_articles_are_sent_by_title_first(self) -> None:
+        self._first_refresh()
+
+        with patch(
+            "news.summarize_with_ai",
+            return_value=[
+                {"article_index": 1, "summary": "-", "provider": "Groq", "duplicate_of": None},
+                {"article_index": 2, "summary": "Résumé", "provider": "Groq", "duplicate_of": None},
+            ],
+        ) as summarize:
+            summarize_categories_with_ai({"quantum_computing": [self.other, self.old]})
+
+        batch = summarize.call_args.args[0]
+        self.assertEqual([a.url for a in batch], [self.old.url, self.other.url])
+        self.assertEqual([a.already_summarized for a in batch], [True, False])
+
+    def test_new_article_repeating_a_cached_one_is_hidden_via_story_key(self) -> None:
+        self._first_refresh()
+
+        with patch(
+            "news.summarize_with_ai",
+            return_value=[
+                {"article_index": 1, "summary": "-", "provider": "Groq", "duplicate_of": None},
+                {"article_index": 2, "summary": "Résumé répété", "provider": "Groq", "duplicate_of": 1},
+            ],
+        ):
+            result = summarize_categories_with_ai(
+                {"quantum_computing": [self.new, self.old]}
+            )
+
+        points = {p["article_index"]: p for p in result["quantum_computing"]}
+        self.assertEqual(points[1]["story_key"], self.old.url)
+        self.assertEqual(points[2]["story_key"], self.old.url)
+        # The repeat sits before the original in this list: no local pointer,
+        # the shared story key is what hides the second one.
+        self.assertIsNone(points[1]["duplicate_of"])
+
+    def test_repeat_is_remembered_so_unchanged_days_need_no_request(self) -> None:
+        self._first_refresh()
+        with patch(
+            "news.summarize_with_ai",
+            return_value=[
+                {"article_index": 1, "summary": "-", "provider": "Groq", "duplicate_of": None},
+                {"article_index": 2, "summary": "Répété", "provider": "Groq", "duplicate_of": 1},
+            ],
+        ):
+            summarize_categories_with_ai({"quantum_computing": [self.new, self.old]})
+
+        with patch("news.summarize_with_ai") as summarize:
+            result = summarize_categories_with_ai(
+                {"quantum_computing": [self.new, self.old]}
+            )
+
+        summarize.assert_not_called()
+        self.assertEqual(
+            {p["story_key"] for p in result["quantum_computing"]}, {self.old.url}
+        )
+
+    def test_repeat_of_a_repeat_shares_the_same_root_story(self) -> None:
+        self._first_refresh()
+        third = _titled("IBM chip reaches 1,000 qubits milestone", "https://example.org/third")
+        with patch(
+            "news.summarize_with_ai",
+            return_value=[
+                {"article_index": 1, "summary": "-", "provider": "Groq", "duplicate_of": None},
+                {"article_index": 2, "summary": "R", "provider": "Groq", "duplicate_of": 1},
+            ],
+        ):
+            summarize_categories_with_ai({"quantum_computing": [self.new, self.old]})
+        with patch(
+            "news.summarize_with_ai",
+            return_value=[
+                {"article_index": 1, "summary": "-", "provider": "Groq", "duplicate_of": None},
+                {"article_index": 2, "summary": "-", "provider": "Groq", "duplicate_of": None},
+                {"article_index": 3, "summary": "R", "provider": "Groq", "duplicate_of": 2},
+            ],
+        ):
+            result = summarize_categories_with_ai(
+                {"quantum_computing": [third, self.old, self.new]}
+            )
+
+        keys = {p["story_key"] for p in result["quantum_computing"]}
+        self.assertEqual(keys, {self.old.url})
+
+    def test_model_skipping_context_articles_does_not_trigger_a_retry(self) -> None:
+        articles = [
+            Article(**{**_story(1).__dict__, "already_summarized": True}),
+            _story(2),
+        ]
+        points = [{"article_index": 2, "summary": "Deux", "duplicate_of": None}]
+
+        with (
+            patch.dict("os.environ", GROQ_ONLY_ENVIRONMENT, clear=True),
+            patch(
+                "news.urllib.request.urlopen", return_value=_chat_response(points)
+            ) as urlopen,
+        ):
+            result = summarize_with_ai(articles)
+
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual([p["article_index"] for p in result], [2])
+        payload = json.loads(urlopen.call_args.args[0].data)
+        sent = json.loads(payload["messages"][1]["content"])
+        self.assertEqual(sent[0], {"article_index": 1, "title": articles[0].title, "source": "Research News", "deja_resume": True})
+        self.assertIn("deja_resume", payload["messages"][0]["content"])
+
+
+class ReportShowsEachStoryOnceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        patcher = patch(
+            "news._summary_cache_path",
+            return_value=Path(directory.name) / "summary_cache.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _load(self, by_category, summarize) -> list:
+        widget = NewsWidget.__new__(NewsWidget)
+        widget.results = queue.Queue()
+        with (
+            patch("app.fetch_articles", side_effect=lambda c: (list(by_category[c]), [])),
+            patch("app.fetch_article_bodies", side_effect=lambda a: (a, [])),
+            patch("news.summarize_with_ai", summarize),
+        ):
+            widget._load_news()
+        return widget.results.get_nowait()[1]
+
+    def test_same_story_in_two_tabs_is_shown_in_the_first_one_only(self) -> None:
+        shared = _titled("Quantum simulation speeds up engineering design workflows", "https://x.example/1")
+        by_category = {
+            "quantum_computing": [shared],
+            "world_models": [_titled("World model news", "https://x.example/2")],
+            "computational_engineering": [
+                _titled("Quantum simulation speeds up engineering design workflows", "https://y.example/9", "Other"),
+                _titled("Engineering news", "https://x.example/3"),
+            ],
+        }
+        summarize = MagicMock(
+            side_effect=lambda batch: [
+                {"article_index": i, "summary": f"R{i}", "duplicate_of": None}
+                for i in range(1, len(batch) + 1)
+            ]
+        )
+
+        results = self._load(by_category, summarize)
+
+        self.assertEqual(len(summarize.call_args.args[0]), 3)
+        self.assertEqual([len(r[1]) for r in results], [1, 1, 1])
+        self.assertEqual(results[2][1][0].url, "https://x.example/3")
+        self.assertTrue(any("1 article(s) masqué(s)" in w for w in results[2][3]))
+
+    def test_ai_flag_across_tabs_hides_the_later_article(self) -> None:
+        by_category = {
+            "quantum_computing": [_titled("Chip news one", "https://x.example/1")],
+            "world_models": [_titled("Totally different wording of it", "https://x.example/2")],
+            "computational_engineering": [],
+        }
+        summarize = MagicMock(
+            return_value=[
+                {"article_index": 1, "summary": "R1", "duplicate_of": None},
+                {"article_index": 2, "summary": "R2", "duplicate_of": 1},
+            ]
+        )
+
+        results = self._load(by_category, summarize)
+
+        self.assertEqual([len(r[1]) for r in results], [1, 0, 0])
+
+    def test_obvious_repeats_are_hidden_even_without_ai(self) -> None:
+        by_category = {
+            "quantum_computing": [
+                _titled("IBM unveils a 1,000 qubit quantum processor - A", "https://a.example/1", "A"),
+                _titled("IBM unveils a 1,000 qubit quantum processor - B", "https://b.example/2", "B"),
+            ],
+            "world_models": [],
+            "computational_engineering": [],
+        }
+        summarize = MagicMock(side_effect=NewsError("Aucun service IA."))
+
+        results = self._load(by_category, summarize)
+
+        self.assertEqual(len(results[0][1]), 1)
+        self.assertTrue(any("Seuls les doublons évidents" in w for w in results[0][3]))
 
 
 if __name__ == "__main__":

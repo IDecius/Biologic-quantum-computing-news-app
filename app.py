@@ -19,6 +19,7 @@ from news import (
     DEFAULT_CATEGORY,
     NEWS_CATEGORIES,
     NewsError,
+    drop_repeated_stories,
     fetch_article_bodies,
     fetch_articles,
     summarize_categories_with_ai,
@@ -29,8 +30,11 @@ POLL_INTERVAL_MS = 100
 
 
 def _filter_duplicate_articles(
-    articles: list[Article], points: list[dict[str, Any]]
+    articles: list[Article],
+    points: list[dict[str, Any]],
+    seen_story_keys: set[str] | None = None,
 ) -> tuple[list[Article], list[dict[str, Any]], int]:
+    """Hide repeated stories; ``seen_story_keys`` spans the whole report."""
     duplicate_indexes = {
         point["article_index"]
         for point in points
@@ -39,6 +43,20 @@ def _filter_duplicate_articles(
         and isinstance(point.get("duplicate_of"), int)
         and not isinstance(point.get("duplicate_of"), bool)
     }
+    if seen_story_keys is not None:
+        points_by_index = {
+            point["article_index"]: point
+            for point in points
+            if isinstance(point.get("article_index"), int)
+        }
+        for index, article in enumerate(articles, start=1):
+            if index in duplicate_indexes:
+                continue
+            key = points_by_index.get(index, {}).get("story_key") or article.url
+            if key in seen_story_keys:
+                duplicate_indexes.add(index)
+            else:
+                seen_story_keys.add(key)
     if not duplicate_indexes:
         return articles, points, 0
 
@@ -252,6 +270,15 @@ class NewsWidget:
             articles_by_category[category] = articles
             warnings_by_category[category] = warnings
 
+        articles_by_category, repeated_counts = drop_repeated_stories(
+            articles_by_category
+        )
+        for category, count in repeated_counts.items():
+            warnings_by_category[category].append(
+                f"{count} article(s) masqué(s) : même adresse ou même titre "
+                "qu’un article déjà affiché."
+            )
+
         ai_error: str | None = None
         try:
             points_by_category = summarize_categories_with_ai(articles_by_category)
@@ -260,6 +287,7 @@ class NewsWidget:
             points_by_category = {}
 
         category_results = []
+        seen_story_keys: set[str] = set()
         for category in NEWS_CATEGORIES:
             articles = articles_by_category[category]
             warnings = warnings_by_category[category]
@@ -282,13 +310,13 @@ class NewsWidget:
                 warnings.append(
                     f"Résumé IA indisponible : {ai_error} "
                     "Les extraits de secours peuvent rester dans la langue source. "
-                    "Les doublons ne peuvent pas être vérifiés."
+                    "Seuls les doublons évidents (même adresse ou même titre) sont masqués."
                 )
             else:
                 points = points_by_category.get(category, [])
 
             articles, points, duplicate_count = _filter_duplicate_articles(
-                articles, points
+                articles, points, seen_story_keys
             )
             if duplicate_count:
                 warnings.append(

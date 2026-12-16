@@ -93,9 +93,19 @@ pour forcer de nouveaux résumés.
 - Les extraits locaux de secours (sans IA) ne sont jamais enregistrés dans ce
   fichier : après l’ajout d’une clé, les articles sont résumés par l’IA à
   l’actualisation suivante.
-- Les doublons sont recherchés entre les articles envoyés ensemble dans la même
-  requête. Un nouvel article n’est donc pas comparé aux articles déjà résumés
-  lors d’une actualisation précédente.
+- Une même nouvelle n’apparaît qu’une seule fois dans tout le rapport, dans le
+  premier onglet où elle est trouvée et à la place de l’article le plus récent.
+  Deux contrôles s’ajoutent :
+  - **sans IA**, avant le résumé : même adresse (sans paramètres de suivi), même
+    titre (hors nom du média, accents et majuscules) ou titre quasi identique.
+    Des numéros différents (T3/T4, version 1/2) comptent toujours comme des
+    nouvelles différentes;
+  - **par l’IA**, dans la même requête : les titres des articles déjà résumés
+    lors d’une actualisation précédente lui sont envoyés (sans texte, sans
+    résumé à produire) afin qu’elle repère un nouvel article qui les répète.
+    Le doublon repéré est mémorisé dans le cache.
+  Sans service IA, seuls les doublons évidents du premier contrôle sont masqués.
+  Un onglet peut donc compter moins de 10 articles.
 - Si le modèle oublie certains articles, une seule requête supplémentaire est
   faite, uniquement pour ceux-là (Groq, Mistral et Gemini). Un indicateur de
   doublon absent ou invalide ne déclenche pas de nouvelle requête : l’article
