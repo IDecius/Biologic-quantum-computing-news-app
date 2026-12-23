@@ -7,11 +7,13 @@ import email.utils
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 import html
+import io
 from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -85,6 +87,9 @@ MAX_ARTICLE_BYTES = 1_000_000
 MAX_ARTICLE_TEXT_CHARS = 10_000
 MAX_AI_INPUT_CHARS = 2_500
 LOCAL_SUMMARY_PROVIDER = "Extrait local (sans IA)"
+# A provider asking to retry within this delay (rate limit per minute) is waited
+# for once instead of being abandoned for the next provider.
+MAX_RATE_LIMIT_WAIT_SECONDS = 60.0
 GOOGLE_BATCHEXECUTE_URL = (
     "https://news.google.com/_/DotsSplashUi/data/batchexecute"
 )
@@ -932,6 +937,7 @@ def _summarize_with_chat_completions(
     base_url: str,
     model: str,
     retry_missing: bool = True,
+    waited_for_rate_limit: bool = False,
 ) -> list[dict[str, Any]]:
     payload = {
         "model": model,
@@ -958,6 +964,29 @@ def _summarize_with_chat_completions(
         content = result["choices"][0]["message"]["content"]
         points = json.loads(content)["points"]
     except urllib.error.HTTPError as exc:
+        if exc.code == 429 and not waited_for_rate_limit:
+            try:
+                body = exc.read()
+            except OSError:
+                body = b""
+            finally:
+                exc.close()
+            wait = _rate_limit_wait_seconds(exc.headers, body)
+            if wait is not None:
+                time.sleep(wait)
+                return _summarize_with_chat_completions(
+                    articles,
+                    api_key,
+                    provider=provider,
+                    base_url=base_url,
+                    model=model,
+                    retry_missing=retry_missing,
+                    waited_for_rate_limit=True,
+                )
+            # Not worth waiting: report the error with its original details.
+            exc = urllib.error.HTTPError(
+                exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(body)
+            )
         if exc.code == 413 and len(articles) > 1:
             exc.close()
             midpoint = len(articles) // 2
@@ -968,6 +997,7 @@ def _summarize_with_chat_completions(
                 base_url=base_url,
                 model=model,
                 retry_missing=retry_missing,
+                waited_for_rate_limit=waited_for_rate_limit,
             )
             second_half = [] if all(a.already_summarized for a in articles[midpoint:]) else _summarize_with_chat_completions(
                 articles[midpoint:],
@@ -976,6 +1006,7 @@ def _summarize_with_chat_completions(
                 base_url=base_url,
                 model=model,
                 retry_missing=retry_missing,
+                waited_for_rate_limit=waited_for_rate_limit,
             )
             return first_half + [
                 {
@@ -1011,8 +1042,43 @@ def _summarize_with_chat_completions(
             base_url=base_url,
             model=model,
             retry_missing=False,
+            waited_for_rate_limit=waited_for_rate_limit,
         ),
     )
+
+
+def _rate_limit_wait_seconds(headers: Any, body: bytes) -> float | None:
+    """Seconds to wait before retrying a 429, or None if not worth waiting.
+
+    Reads the provider's own hint: Retry-After header, or "try again in 47.2s"
+    / "in 1m2.5s" in the message.
+    """
+    delay: float | None = None
+    retry_after = headers.get("Retry-After") if headers else None
+    if retry_after:
+        try:
+            delay = float(retry_after)
+        except ValueError:
+            delay = None
+    if delay is None:
+        text = body.decode("utf-8", errors="replace")
+        match = re.search(
+            r"try again in\s+(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?"
+            r"(?:(\d+(?:\.\d+)?)ms)?",
+            text,
+            re.IGNORECASE,
+        )
+        if match and any(match.groups()):
+            hours, minutes, seconds, millis = match.groups()
+            delay = (
+                int(hours or 0) * 3600
+                + int(minutes or 0) * 60
+                + float(seconds or 0)
+                + float(millis or 0) / 1000
+            )
+    if delay is None or delay < 0 or delay > MAX_RATE_LIMIT_WAIT_SECONDS:
+        return None
+    return delay + 1.0
 
 
 def _provider_http_error(
