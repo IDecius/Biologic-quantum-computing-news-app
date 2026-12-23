@@ -110,6 +110,12 @@ pour forcer de nouveaux résumés.
   faite, uniquement pour ceux-là (Groq, Mistral et Gemini). Un indicateur de
   doublon absent ou invalide ne déclenche pas de nouvelle requête : l’article
   reste simplement affiché.
+- Si un fournisseur refuse la requête pour dépassement de limite par minute
+  (HTTP 429) en indiquant un délai de 60 secondes ou moins (« try again in
+  47s » ou en-tête `Retry-After`), l’application attend ce délai, plus une
+  seconde, puis réessaie **une seule fois** chez ce fournisseur avant de passer
+  au suivant. Un délai plus long, ou absent, n’est pas attendu. L’actualisation
+  peut alors durer près d’une minute de plus.
 - Seuls les 2 500 premiers caractères du texte de chaque article sont transmis
   au modèle.
 

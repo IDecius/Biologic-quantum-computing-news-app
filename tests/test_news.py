@@ -19,6 +19,7 @@ from app import (
     main,
     scheduled_delay_ms,
 )
+import news
 from news import (
     Article,
     drop_repeated_stories,
@@ -1923,6 +1924,103 @@ class ReportShowsEachStoryOnceTests(unittest.TestCase):
 
         self.assertEqual(len(results[0][1]), 1)
         self.assertTrue(any("Seuls les doublons évidents" in w for w in results[0][3]))
+
+
+GROQ_429_MESSAGE = (
+    "Rate limit reached for model `openai/gpt-oss-120b` on tokens per minute "
+    "(TPM): Limit 8000, Used 7972, Requested 6323. Please try again in 47.2125s."
+)
+
+
+def _http_429(message: str, headers: dict[str, str] | None = None) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://api.groq.com/openai/v1/chat/completions",
+        429,
+        "Too Many Requests",
+        headers or {},
+        io.BytesIO(json.dumps({"error": {"message": message}}).encode("utf-8")),
+    )
+
+
+class RateLimitWaitTests(unittest.TestCase):
+    def _summarize(self, side_effect):
+        articles = [_story(1), _story(2)]
+        with (
+            patch.dict("os.environ", GROQ_ONLY_ENVIRONMENT, clear=True),
+            patch("news.time.sleep") as sleep,
+            patch("news.urllib.request.urlopen", side_effect=side_effect) as urlopen,
+        ):
+            try:
+                result = summarize_with_ai(articles)
+            except NewsError as exc:
+                result = exc
+        return result, sleep, urlopen
+
+    @staticmethod
+    def _ok() -> MagicMock:
+        return _chat_response(
+            [
+                {"article_index": 1, "summary": "Un", "duplicate_of": None},
+                {"article_index": 2, "summary": "Deux", "duplicate_of": None},
+            ]
+        )
+
+    def test_waits_for_the_delay_given_by_the_provider_then_retries_once(self) -> None:
+        result, sleep, urlopen = self._summarize(
+            [_http_429(GROQ_429_MESSAGE), self._ok()]
+        )
+
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once()
+        self.assertAlmostEqual(sleep.call_args.args[0], 48.2125, places=3)
+        self.assertEqual([p["summary"] for p in result], ["Un", "Deux"])
+        self.assertEqual(result[0]["provider"], "Groq")
+
+    def test_retry_after_header_is_used_when_present(self) -> None:
+        _result, sleep, _urlopen = self._summarize(
+            [_http_429("Too many requests", {"Retry-After": "12"}), self._ok()]
+        )
+
+        self.assertAlmostEqual(sleep.call_args.args[0], 13.0, places=3)
+
+    def test_minutes_and_milliseconds_are_understood(self) -> None:
+        def wait(message: bytes) -> float | None:
+            return news._rate_limit_wait_seconds({}, message)
+
+        self.assertIsNone(wait(b"Please try again in 1m2.5s."))
+        with patch("news.MAX_RATE_LIMIT_WAIT_SECONDS", 120.0):
+            self.assertAlmostEqual(wait(b"Please try again in 1m2.5s."), 63.5, places=3)
+        self.assertAlmostEqual(wait(b"Please try again in 850ms."), 1.85, places=3)
+        self.assertAlmostEqual(wait(b"Please try again in 47.2125s."), 48.2125, places=3)
+        self.assertIsNone(wait(b"Quota exceeded."))
+
+    def test_a_long_delay_is_not_waited_for(self) -> None:
+        result, sleep, urlopen = self._summarize(
+            [_http_429("Please try again in 12m30s.")]
+        )
+
+        sleep.assert_not_called()
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertIsInstance(result, NewsError)
+        self.assertIn("HTTP 429", str(result))
+        self.assertIn("12m30s", str(result))
+
+    def test_a_429_without_any_delay_is_not_waited_for(self) -> None:
+        result, sleep, urlopen = self._summarize([_http_429("Quota exceeded.")])
+
+        sleep.assert_not_called()
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertIn("Quota exceeded", str(result))
+
+    def test_only_one_wait_per_request(self) -> None:
+        result, sleep, urlopen = self._summarize(
+            [_http_429(GROQ_429_MESSAGE), _http_429(GROQ_429_MESSAGE)]
+        )
+
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once()
+        self.assertIsInstance(result, NewsError)
+        self.assertIn("HTTP 429", str(result))
 
 
 if __name__ == "__main__":
